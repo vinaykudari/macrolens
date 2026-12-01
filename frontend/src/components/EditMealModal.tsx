@@ -21,18 +21,13 @@ import {
 } from '../utils/date';
 import { getDisplayMealItems } from '../utils/mealItems';
 import { VoiceDictateButton } from './VoiceDictateButton';
+import { ItemQuantityControl } from './ItemQuantityControl';
+import { itemQuantity, setItemQuantity, updateTotalsForItem } from '../utils/itemQuantity';
 
 interface EditMealModalProps {
   meal: MealRecord | null;
   onClose: () => void;
   onUpdated: (updated: MealRecord) => void;
-}
-
-const MULTIPLIERS = [0.5, 0.75, 1, 1.5, 2] as const;
-
-function scaleRound(val: number, factor: number, decimals = 1): number {
-  const p = Math.pow(10, decimals);
-  return Math.round(val * factor * p) / p;
 }
 
 export const EditMealModal: React.FC<EditMealModalProps> = ({
@@ -57,15 +52,6 @@ export const EditMealModal: React.FC<EditMealModalProps> = ({
   const [refineAppliedNote, setRefineAppliedNote] = useState<string | null>(null);
   const [showManualNumbers, setShowManualNumbers] = useState<boolean>(false);
 
-  // Store 1x baseline so switching multiplier chips never drifts
-  const [baseMacros, setBaseMacros] = useState({
-    calories: 0,
-    protein_g: 0,
-    carbs_g: 0,
-    fat_g: 0,
-  });
-  const [baseItems, setBaseItems] = useState<MealItem[]>([]);
-
   const [saving, setSaving] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -88,23 +74,6 @@ export const EditMealModal: React.FC<EditMealModalProps> = ({
 
     const displayItems = getDisplayMealItems(meal);
     setItems(displayItems);
-
-    setBaseMacros({
-      calories: meal.calories / oldMult,
-      protein_g: meal.protein_g / oldMult,
-      carbs_g: meal.carbs_g / oldMult,
-      fat_g: meal.fat_g / oldMult,
-    });
-    setBaseItems(
-      displayItems.map((it) => ({
-        ...it,
-        estimated_grams: it.estimated_grams / oldMult,
-        calories: it.calories / oldMult,
-        protein_g: it.protein_g / oldMult,
-        carbs_g: it.carbs_g / oldMult,
-        fat_g: it.fat_g / oldMult,
-      }))
-    );
 
     setInstruction('');
     setRefineAppliedNote(null);
@@ -138,17 +107,10 @@ export const EditMealModal: React.FC<EditMealModalProps> = ({
       if (refined.meal_name) setMealName(refined.meal_name);
       setMultiplier(1);
       setItems(nextItems);
-      setBaseItems(nextItems);
       setCalories(String(Math.round(cal)));
       setProtein(String(Math.round(pro * 10) / 10));
       setCarbs(String(Math.round(carb * 10) / 10));
       setFat(String(Math.round(f * 10) / 10));
-      setBaseMacros({
-        calories: cal,
-        protein_g: pro,
-        carbs_g: carb,
-        fat_g: f,
-      });
       if (refined.notes) {
         setNotes(refined.notes);
       }
@@ -165,98 +127,40 @@ export const EditMealModal: React.FC<EditMealModalProps> = ({
     }
   };
 
-  const handleMultiplierChange = (nextMult: number) => {
-    setMultiplier(nextMult);
-    setCalories(String(Math.round(baseMacros.calories * nextMult)));
-    setProtein(String(scaleRound(baseMacros.protein_g, nextMult, 1)));
-    setCarbs(String(scaleRound(baseMacros.carbs_g, nextMult, 1)));
-    setFat(String(scaleRound(baseMacros.fat_g, nextMult, 1)));
-    setItems(
-      baseItems.map((it) => ({
-        ...it,
-        estimated_grams: Math.round(it.estimated_grams * nextMult),
-        calories: Math.round(it.calories * nextMult),
-        protein_g: scaleRound(it.protein_g, nextMult, 1),
-        carbs_g: scaleRound(it.carbs_g, nextMult, 1),
-        fat_g: scaleRound(it.fat_g, nextMult, 1),
-      }))
-    );
+  const handleManualMacroEdit = (field: 'calories' | 'protein_g' | 'carbs_g' | 'fat_g', value: string) => {
+    if (field === 'calories') setCalories(value);
+    if (field === 'protein_g') setProtein(value);
+    if (field === 'carbs_g') setCarbs(value);
+    if (field === 'fat_g') setFat(value);
   };
 
-  const handleManualMacroEdit = (
-    field: 'calories' | 'protein_g' | 'carbs_g' | 'fat_g',
-    rawVal: string
-  ) => {
-    const num = Math.max(0, Number(rawVal) || 0);
-    if (field === 'calories') setCalories(rawVal);
-    if (field === 'protein_g') setProtein(rawVal);
-    if (field === 'carbs_g') setCarbs(rawVal);
-    if (field === 'fat_g') setFat(rawVal);
-
-    setBaseMacros((prev) => ({
-      ...prev,
-      [field]: num / (multiplier || 1),
-    }));
+  const updateItem = (index: number, after: MealItem | null) => {
+    const before = items[index];
+    if (!before) return;
+    const total = updateTotalsForItem({
+      calories: Number(calories) || 0, protein_g: Number(protein) || 0,
+      carbs_g: Number(carbs) || 0, fat_g: Number(fat) || 0,
+    }, before, after);
+    setItems((current) => after ? current.map((item, i) => i === index ? after : item) : current.filter((_, i) => i !== index));
+    setCalories(String(Math.round(total.calories * 10) / 10));
+    setProtein(String(Math.round(total.protein_g * 10) / 10));
+    setCarbs(String(Math.round(total.carbs_g * 10) / 10));
+    setFat(String(Math.round(total.fat_g * 10) / 10));
+    setMultiplier(1);
   };
 
-  const syncTotalsFromItems = (nextItems: MealItem[]) => {
-    if (nextItems.length === 0) return;
-    const sumCal = nextItems.reduce((a, b) => a + (Number(b.calories) || 0), 0);
-    const sumPro = nextItems.reduce((a, b) => a + (Number(b.protein_g) || 0), 0);
-    const sumCarb = nextItems.reduce((a, b) => a + (Number(b.carbs_g) || 0), 0);
-    const sumFat = nextItems.reduce((a, b) => a + (Number(b.fat_g) || 0), 0);
-    setCalories(String(Math.round(sumCal)));
-    setProtein(String(Math.round(sumPro * 10) / 10));
-    setCarbs(String(Math.round(sumCarb * 10) / 10));
-    setFat(String(Math.round(sumFat * 10) / 10));
-    setBaseMacros({
-      calories: sumCal / (multiplier || 1),
-      protein_g: sumPro / (multiplier || 1),
-      carbs_g: sumCarb / (multiplier || 1),
-      fat_g: sumFat / (multiplier || 1),
-    });
+  const handleQuantityChange = (index: number, quantity: number) => {
+    const before = items[index];
+    if (!before || quantity === itemQuantity(before)) return;
+    updateItem(index, setItemQuantity(before, quantity));
   };
 
-  const handleItemEdit = (
-    idx: number,
-    field: keyof MealItem,
-    value: string
-  ) => {
-    const nextItems = items.map((it, i) => {
-      if (i !== idx) return it;
-      if (field === 'name' || field === 'portion_description') {
-        return { ...it, [field]: value };
-      }
-      return { ...it, [field]: Math.max(0, Number(value) || 0) };
-    });
-    setItems(nextItems);
-    setBaseItems(
-      nextItems.map((it) => ({
-        ...it,
-        estimated_grams: it.estimated_grams / (multiplier || 1),
-        calories: it.calories / (multiplier || 1),
-        protein_g: it.protein_g / (multiplier || 1),
-        carbs_g: it.carbs_g / (multiplier || 1),
-        fat_g: it.fat_g / (multiplier || 1),
-      }))
-    );
-    if (
-      field === 'calories' ||
-      field === 'protein_g' ||
-      field === 'carbs_g' ||
-      field === 'fat_g'
-    ) {
-      syncTotalsFromItems(nextItems);
-    }
+  const handleItemEdit = (index: number, field: 'calories' | 'protein_g' | 'carbs_g' | 'fat_g', value: string) => {
+    const item = items[index];
+    if (item) updateItem(index, { ...item, [field]: Math.max(0, Number(value) || 0) });
   };
 
-  const handleRemoveItem = (idx: number) => {
-    const nextItems = items.filter((_, i) => i !== idx);
-    const nextBaseItems = baseItems.filter((_, i) => i !== idx);
-    setItems(nextItems);
-    setBaseItems(nextBaseItems);
-    syncTotalsFromItems(nextItems);
-  };
+  const handleRemoveItem = (index: number) => updateItem(index, null);
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -419,27 +323,6 @@ export const EditMealModal: React.FC<EditMealModalProps> = ({
             </label>
           </div>
 
-          <div className="field">
-            <span className="field-label">
-              <span>Portion Multiplier</span>
-              <span className="tabular text-cal">
-                {multiplier}x
-              </span>
-            </span>
-            <div className="chip-row">
-              {MULTIPLIERS.map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  className={`chip chip-multiplier ${multiplier === m ? 'is-active' : ''}`}
-                  onClick={() => handleMultiplierChange(m)}
-                >
-                  {m}x
-                </button>
-              ))}
-            </div>
-          </div>
-
           {/* Live Totals Summary Strip */}
           <div className="live-totals-grid tabular">
             <div className="live-total-box live-total-box--cal">
@@ -477,11 +360,12 @@ export const EditMealModal: React.FC<EditMealModalProps> = ({
                     <div className="flex-1">
                       <div className="meal-item-name">{item.name}</div>
                       <div className="meal-item-portion tabular">
-                        {item.portion_description}
+                        {item.portion_description && (item.quantity_unit || 'portion') === 'portion' && itemQuantity(item) !== 1 ? 'Per portion: ' : ''}{item.portion_description}
                         {item.estimated_grams > 0
                           ? ` · ~${Math.round(item.estimated_grams)}g`
                           : ''}
                       </div>
+                      <ItemQuantityControl item={item} onChange={(value) => handleQuantityChange(idx, value)} disabled={saving || refining} />
                     </div>
                     <div className="meal-item-macros tabular">
                       <strong>{Math.round(item.calories)} kcal</strong>

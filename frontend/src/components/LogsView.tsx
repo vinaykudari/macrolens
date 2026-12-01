@@ -17,6 +17,7 @@ import { apiClient, ApiError } from '../api/client';
 import type { DailyDashboardResponse, MealRecord, PaginatedMealsResponse } from '../types/api';
 import { formatMealDateTime, formatLongDate, getLocalDateString, getTzOffsetMinutes, normalizeIsoTimestamp, parseLocalDateString, shiftDateString } from '../utils/date';
 import { getDisplayMealItems } from '../utils/mealItems';
+import { itemPortionDetail, itemQuantityLabel } from '../utils/itemQuantity';
 import { MealPhotoThumbnail, PhotoLightboxModal } from './MealPhoto';
 import { LogExport } from './LogExport';
 import type { SnapInitialTab } from './SnapMealSheet';
@@ -282,11 +283,11 @@ export const LogsView: React.FC<LogsViewProps> = ({
                         <div key={`${meal.id}-logitem-${idx}`} className="log-item-pill-row">
                           <div className="log-item-left">
                             <span className="log-item-name">{item.name}</span>
-                            {(item.portion_description || item.estimated_grams > 0) && (
+                            {(
                               <span className="log-item-portion tabular">
-                                {item.portion_description}
+                                {itemQuantityLabel(item)}{item.portion_description ? ` · ${itemPortionDetail(item)}` : ''}
                                 {item.estimated_grams > 0
-                                  ? `${item.portion_description ? ' · ' : ''}~${Math.round(
+                                  ? ` · ~${Math.round(
                                       item.estimated_grams
                                     )}g`
                                   : ''}

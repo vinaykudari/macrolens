@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import re
 import urllib.error
@@ -63,7 +64,8 @@ Follow these rules strictly:
    - When the user indicates partial consumption (e.g., "only ate half"), reflect the actually consumed amount in `items`, `estimated_grams`, `total`, and `notes`.
 
 5. Output structure & natural item grouping:
-   - Group distinct meal components at natural human-countable granularity (e.g., "3 eggs" with `portion_description` "3 large eggs" rather than 3 separate egg lines or splitting whites/yolks; "1 bowl oatmeal" for a bowl of oats; "1 medium banana"), while keeping separate side sauces/dips in their own entry.
+   - Group distinct meal components at natural human-countable granularity rather than splitting individual eggs or other units; keep separate side sauces/dips in their own entry.
+   - For each item return a positive `quantity` and singular `quantity_unit` (for example 3 and "egg", 2 and "slice", 1.5 and "cup"). Use 1 and "portion" when a meaningful unit cannot be inferred. `name` and `portion_description` should describe the food without repeating the quantity. All grams and nutrients are for the entire stated quantity, not one unit.
    - Give each item its own accurate `estimated_grams`, `calories`, `protein_g`, `carbs_g`, and `fat_g`.
    - Ensure `total` equals the sum of all `items` and calories stay consistent with macros (~4*protein + 4*carbs + 9*fat).
    - Set `confidence` to "high" (clear scale cue or readable nutrition label and unobstructed food), "medium" (reasonable visual cues with minor uncertainty), or "low" (occluded, blurry, dark, ambiguous oils/sauces, or no scale cue).
@@ -101,7 +103,8 @@ Estimate accurate calories and macronutrients from the user's free-text descript
 
 Follow these rules strictly:
 1. Natural human-countable item grouping:
-   - Group distinct meal components at natural human-countable granularity (e.g., "3 scrambled eggs", "1 bowl oats", "1 medium banana", "2 slices sourdough toast") rather than splitting individual eggs or raw whites/yolks.
+   - Group distinct meal components at natural human-countable granularity rather than splitting individual eggs or raw whites/yolks.
+   - For each item return a positive `quantity` and singular `quantity_unit` (for example 3 and "egg", 2 and "slice", 1.5 and "cup"). Use 1 and "portion" when a meaningful unit cannot be inferred. `name` and `portion_description` should describe the food without repeating the quantity. All grams and nutrients are for the entire stated quantity, not one unit.
    - Keep separate sauces, dressings, or toppings distinct when meaningful so the user can adjust them easily.
    - Give each item realistic `portion_description`, `estimated_grams`, `calories`, `protein_g`, `carbs_g`, and `fat_g`.
 
@@ -134,7 +137,7 @@ When a photo is supplied, use it as visual context for the original meal. The us
 Follow these rules strictly:
 1. Preserve & modify cleanly:
    - Keep existing `items[]` that the user did not change, and update, scale, remove, or add items according to their `instruction` (e.g., "actually had 2 eggs instead of 3", "also had a banana", "half the rice", "no dressing").
-   - Group items at natural human-countable granularity (e.g., "2 scrambled eggs", "1 medium banana", "1 bowl oats").
+   - Preserve quantities and units for unchanged items. For changed or new items return a positive `quantity` and singular `quantity_unit` (e.g., 2 and "egg"); use 1 and "portion" when uncertain. Names and descriptions should not repeat the quantity. All nutrients and grams represent the entire stated quantity.
 
 2. Output consistency:
    - Recompute `total` so it equals the sum of all updated `items` and matches ~4*protein + 4*carbs + 9*fat.
@@ -229,6 +232,8 @@ GEMINI_REST_RESPONSE_SCHEMA: dict[str, Any] = {
                 "required": [
                     "name",
                     "portion_description",
+                    "quantity",
+                    "quantity_unit",
                     "estimated_grams",
                     "calories",
                     "protein_g",
@@ -238,6 +243,8 @@ GEMINI_REST_RESPONSE_SCHEMA: dict[str, Any] = {
                 "properties": {
                     "name": {"type": "STRING"},
                     "portion_description": {"type": "STRING"},
+                    "quantity": {"type": "NUMBER"},
+                    "quantity_unit": {"type": "STRING"},
                     "estimated_grams": {"type": "NUMBER"},
                     "calories": {"type": "NUMBER"},
                     "protein_g": {"type": "NUMBER"},
@@ -277,6 +284,8 @@ def _build_sdk_response_schema() -> Any:
                     required=[
                         "name",
                         "portion_description",
+                        "quantity",
+                        "quantity_unit",
                         "estimated_grams",
                         "calories",
                         "protein_g",
@@ -286,6 +295,8 @@ def _build_sdk_response_schema() -> Any:
                     properties={
                         "name": types.Schema(type=types.Type.STRING),
                         "portion_description": types.Schema(type=types.Type.STRING),
+                        "quantity": types.Schema(type=types.Type.NUMBER),
+                        "quantity_unit": types.Schema(type=types.Type.STRING),
                         "estimated_grams": types.Schema(type=types.Type.NUMBER),
                         "calories": types.Schema(type=types.Type.NUMBER),
                         "protein_g": types.Schema(type=types.Type.NUMBER),
@@ -468,10 +479,19 @@ def parse_gemini_analysis_response(raw_text: str) -> dict[str, Any]:
         if not isinstance(raw_item, dict):
             continue
         item_name = str(raw_item.get("name") or "").strip() or "Food item"
+        try:
+            quantity = float(raw_item.get("quantity", 1))
+        except (TypeError, ValueError):
+            quantity = 1.0
+        if not math.isfinite(quantity) or not 0 < quantity <= 10000:
+            quantity = 1.0
+        quantity_unit = str(raw_item.get("quantity_unit") or "portion").strip()[:30] or "portion"
         normalized_items.append(
             {
                 "name": item_name,
                 "portion_description": str(raw_item.get("portion_description") or "").strip(),
+                "quantity": quantity,
+                "quantity_unit": quantity_unit,
                 "estimated_grams": _non_negative_float(raw_item.get("estimated_grams"), 0.0),
                 "calories": _non_negative_float(raw_item.get("calories"), 0.0),
                 "protein_g": _non_negative_float(raw_item.get("protein_g"), 0.0),

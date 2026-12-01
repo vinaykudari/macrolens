@@ -25,6 +25,7 @@ export function getDisplayMealItems(meal: MealRecord): MealItem[] {
   if (diffIfScaled + 1 < diffAsStored) {
     return items.map((it) => ({
       ...it,
+      quantity: (Number(it.quantity) || 1) * mult,
       estimated_grams: Math.round((Number(it.estimated_grams) || 0) * mult),
       calories: Math.round((Number(it.calories) || 0) * mult),
       protein_g: Math.round((Number(it.protein_g) || 0) * mult * 10) / 10,

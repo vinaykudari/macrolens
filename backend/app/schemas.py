@@ -275,6 +275,8 @@ class MealItem(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=255)
     portion_description: str = Field(default="", max_length=255)
+    quantity: float = Field(default=1.0, gt=0, le=10000, allow_inf_nan=False)
+    quantity_unit: str = Field(default="portion", min_length=1, max_length=30)
     estimated_grams: float = Field(default=0.0, ge=0)
     calories: float = Field(..., ge=0)
     protein_g: float = Field(..., ge=0)

@@ -42,6 +42,8 @@ import {
 import { prepareMealImage } from '../utils/image';
 import { readPhotoDate } from '../utils/photoDate';
 import { VoiceDictateButton } from './VoiceDictateButton';
+import { ItemQuantityControl } from './ItemQuantityControl';
+import { itemQuantity, setItemQuantity, updateTotalsForItem } from '../utils/itemQuantity';
 
 export type SnapInitialTab = 'photo' | 'describe' | 'manual';
 
@@ -135,7 +137,6 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
     carbs_g: 0,
     fat_g: 0,
   });
-  const [multiplier, setMultiplier] = useState<number>(1);
   const [confirmNotes, setConfirmNotes] = useState<string>('');
 
   // Discreet collapsible manual numbers fallback
@@ -245,7 +246,6 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
     setEditedMealName('');
     setBaseItems([]);
     setBaseTotal({ calories: 0, protein_g: 0, carbs_g: 0, fat_g: 0 });
-    setMultiplier(1);
     setConfirmNotes('');
     setShowManualEntry(false);
     setManualName('');
@@ -318,7 +318,6 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
       carbs_g: Number(result.total?.carbs_g) || 0,
       fat_g: Number(result.total?.fat_g) || 0,
     });
-    setMultiplier(1);
     setConfirmNotes(result.notes || fallbackNote || '');
   };
 
@@ -369,47 +368,28 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
     }
   };
 
-  const handleRemoveAnalyzedItem = (indexToRemove: number) => {
-    const remaining = baseItems.filter((_, idx) => idx !== indexToRemove);
-    setBaseItems(remaining);
-    if (remaining.length > 0) {
-      const nextTotals = remaining.reduce(
-        (acc, item) => ({
-          calories: acc.calories + (Number(item.calories) || 0),
-          protein_g: acc.protein_g + (Number(item.protein_g) || 0),
-          carbs_g: acc.carbs_g + (Number(item.carbs_g) || 0),
-          fat_g: acc.fat_g + (Number(item.fat_g) || 0),
-        }),
-        { calories: 0, protein_g: 0, carbs_g: 0, fat_g: 0 }
-      );
-      setBaseTotal(nextTotals);
-    } else {
-      setBaseTotal({ calories: 0, protein_g: 0, carbs_g: 0, fat_g: 0 });
-    }
+  const handleQuantityChange = (index: number, quantity: number) => {
+    const before = baseItems[index];
+    if (!before || quantity === itemQuantity(before)) return;
+    const after = setItemQuantity(before, quantity);
+    setBaseItems((items) => items.map((item, i) => i === index ? after : item));
+    setBaseTotal((total) => updateTotalsForItem(total, before, after));
   };
 
-  const scaledTotals = useMemo(
-    () => ({
-      calories: Math.round(baseTotal.calories * multiplier),
-      protein_g: scaleNum(baseTotal.protein_g, multiplier, 1),
-      carbs_g: scaleNum(baseTotal.carbs_g, multiplier, 1),
-      fat_g: scaleNum(baseTotal.fat_g, multiplier, 1),
-    }),
-    [baseTotal, multiplier]
-  );
+  const handleRemoveAnalyzedItem = (index: number) => {
+    const before = baseItems[index];
+    if (!before) return;
+    setBaseItems((items) => items.filter((_, i) => i !== index));
+    setBaseTotal((total) => updateTotalsForItem(total, before, null));
+  };
 
-  const scaledItems = useMemo(
-    () =>
-      baseItems.map((item) => ({
-        ...item,
-        estimated_grams: Math.round(item.estimated_grams * multiplier),
-        calories: Math.round(item.calories * multiplier),
-        protein_g: scaleNum(item.protein_g, multiplier, 1),
-        carbs_g: scaleNum(item.carbs_g, multiplier, 1),
-        fat_g: scaleNum(item.fat_g, multiplier, 1),
-      })),
-    [baseItems, multiplier]
-  );
+  const scaledTotals = {
+    calories: Math.round(baseTotal.calories),
+    protein_g: scaleNum(baseTotal.protein_g, 1, 1),
+    carbs_g: scaleNum(baseTotal.carbs_g, 1, 1),
+    fat_g: scaleNum(baseTotal.fat_g, 1, 1),
+  };
+  const scaledItems = baseItems;
 
   const getLoggedAtPayload = (): string | undefined => {
     if (photoDateRef.current) return photoDateRef.current.toISOString();
@@ -440,7 +420,7 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
             : null,
         confidence: analysis.confidence || null,
         notes: confirmNotes.trim() || null,
-        portion_multiplier: multiplier,
+        portion_multiplier: 1,
         items: scaledItems,
         calories: scaledTotals.calories,
         protein_g: scaledTotals.protein_g,
@@ -481,6 +461,7 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
         fat_g: scaleNum(m.fat_g, 1 / mult, 1),
         items: (m.items || []).map((it) => ({
           ...it,
+          quantity: itemQuantity(it) / mult,
           estimated_grams: Math.round(it.estimated_grams / mult),
           calories: Math.round(it.calories / mult),
           protein_g: scaleNum(it.protein_g, 1 / mult, 1),
@@ -570,6 +551,7 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
       manualItems.length > 0
         ? manualItems.map((it) => ({
             ...it,
+            quantity: itemQuantity(it) * manualMult,
             estimated_grams: Math.round(it.estimated_grams * manualMult),
             calories: Math.round(it.calories * manualMult),
             protein_g: scaleNum(it.protein_g, manualMult, 1),
@@ -1185,29 +1167,6 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
                 />
               </label>
 
-              <div className="field">
-                <span className="field-label">
-                  <span>Portion Consumed</span>
-                  <span className="tabular text-cal">
-                    {multiplier}x
-                  </span>
-                </span>
-                <div className="chip-row">
-                  {MULTIPLIERS.map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      className={`chip chip-multiplier ${
-                        multiplier === m ? 'is-active' : ''
-                      }`}
-                      onClick={() => setMultiplier(m)}
-                    >
-                      {m}x
-                    </button>
-                  ))}
-                </div>
-              </div>
-
               <div className="live-totals-grid tabular">
                 <div className="live-total-box live-total-box--cal">
                   <div className="live-total-val text-cal">
@@ -1239,7 +1198,7 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
                 <div className="field">
                   <span className="field-label">
                     <span>Detected Breakdown ({scaledItems.length})</span>
-                    <span className="text-muted">Tap trash to exclude</span>
+                    <span className="text-muted">Adjust each item</span>
                   </span>
                   <div className="stack-sm">
                     {scaledItems.map((item, idx) => (
@@ -1247,11 +1206,12 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
                         <div className="flex-1">
                           <div className="meal-item-name">{item.name}</div>
                           <div className="meal-item-portion tabular">
-                            {item.portion_description}
+                            {item.portion_description && (item.quantity_unit || 'portion') === 'portion' && itemQuantity(item) !== 1 ? 'Per portion: ' : ''}{item.portion_description}
                             {item.estimated_grams > 0
                               ? ` · ~${item.estimated_grams}g`
                               : ''}
                           </div>
+                          <ItemQuantityControl item={item} onChange={(value) => handleQuantityChange(idx, value)} disabled={saving} />
                         </div>
 
                         <div className="meal-item-macros tabular">

@@ -106,6 +106,8 @@ export interface PushTestResponse {
 export interface MealItem {
   name: string;
   portion_description: string;
+  quantity?: number;
+  quantity_unit?: string;
   estimated_grams: number;
   calories: number;
   protein_g: number;

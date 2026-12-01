@@ -366,6 +366,8 @@ def _scale_items_list(items: list[dict[str, object]], factor: float) -> list[dic
         copy = dict(item)
         for field in ("estimated_grams", "calories", "protein_g", "carbs_g", "fat_g"):
             copy[field] = round(float(copy.get(field, 0.0)) * factor, 1)  # type: ignore[arg-type]
+        if "quantity" in copy:
+            copy["quantity"] = float(copy["quantity"]) * factor  # type: ignore[arg-type]
         scaled.append(copy)
     return scaled
 

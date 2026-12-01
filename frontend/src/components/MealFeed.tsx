@@ -14,6 +14,7 @@ import {
 import type { MealRecord } from '../types/api';
 import { formatDayLabel, formatMealTime, normalizeIsoTimestamp } from '../utils/date';
 import { getDisplayMealItems } from '../utils/mealItems';
+import { itemPortionDetail, itemQuantityLabel } from '../utils/itemQuantity';
 import { MealPhotoThumbnail, PhotoLightboxModal } from './MealPhoto';
 import type { SnapInitialTab } from './SnapMealSheet';
 
@@ -218,7 +219,7 @@ export const MealFeed: React.FC<MealFeedProps> = ({
                             <div style={{ minWidth: 0 }}>
                               <div className="meal-item-name">{item.name}</div>
                               <div className="meal-item-portion tabular">
-                                {item.portion_description}
+                                {itemQuantityLabel(item)}{item.portion_description ? ` · ${itemPortionDetail(item)}` : ''}
                                 {item.estimated_grams > 0
                                   ? ` · ~${Math.round(item.estimated_grams)}g`
                                   : ''}

@@ -2114,3 +2114,43 @@ def test_photo_analysis_reports_provider_limit_clearly(
     assert provider_message not in response.text
     if "spending" not in provider_message:
         assert "spending cap" not in response.text
+
+
+def test_item_quantities_round_trip_and_edit_independently(client: TestClient) -> None:
+    user = _signup_user(client, email="quantities@example.com")
+    headers = _auth_headers(user["access_token"])
+    eggs = {"name": "Eggs", "portion_description": "large", "quantity": 3, "quantity_unit": "egg", "estimated_grams": 150, "calories": 210, "protein_g": 18, "carbs_g": 3, "fat_g": 15}
+    toast = {"name": "Toast", "portion_description": "whole grain", "quantity": 2, "quantity_unit": "slice", "estimated_grams": 80, "calories": 200, "protein_g": 8, "carbs_g": 36, "fat_g": 2}
+    created = client.post('/api/meals', headers=headers, json={"meal_name":"Breakfast", "source":"text", "portion_multiplier":1, "items":[eggs,toast], "calories":410, "protein_g":26, "carbs_g":39, "fat_g":17})
+    assert created.status_code == 201
+    meal=created.json()
+    assert meal['items'][0]['quantity'] == 3 and meal['items'][0]['quantity_unit'] == 'egg'
+    changed = {**eggs, "quantity": 4, "estimated_grams": 200, "calories": 280, "protein_g": 24, "carbs_g": 4, "fat_g": 20}
+    saved = client.patch(f"/api/meals/{meal['id']}", headers=headers, json={"portion_multiplier":1, "items":[changed,toast], "calories":480, "protein_g":32, "carbs_g":40, "fat_g":22})
+    assert saved.status_code == 200
+    assert saved.json()['items'][0]['quantity'] == 4
+    assert saved.json()['items'][1]['quantity'] == 2 and saved.json()['items'][1]['calories'] == 200
+    loaded = client.get('/api/meals/logs', headers=headers).json()['items']
+    stored = next(row for row in loaded if row['id'] == meal['id'])
+    assert stored['items'][0]['quantity'] == 4 and stored['items'][0]['quantity_unit'] == 'egg'
+    assert stored['calories'] == 480 and stored['protein_g'] == 32
+    invalid=client.patch(f"/api/meals/{meal['id']}", headers=headers, json={"items":[{**eggs, "quantity":0}]})
+    assert invalid.status_code == 422
+
+
+def test_legacy_items_default_to_one_portion_and_scale_with_existing_multiplier(client: TestClient) -> None:
+    user = _signup_user(client, email="legacy-quantity@example.com")
+    item={"name":"Eggs", "portion_description":"3 eggs", "estimated_grams":150, "calories":210, "protein_g":18, "carbs_g":3, "fat_g":15}
+    response=client.post('/api/meals', headers=_auth_headers(user['access_token']), json={"meal_name":"Eggs", "source":"manual", "portion_multiplier":2, "items":[item]})
+    assert response.status_code == 201
+    saved=response.json()
+    assert saved['items'][0]['quantity'] == 2
+    assert saved['items'][0]['quantity_unit'] == 'portion'
+    assert saved['items'][0]['calories'] == 420
+
+
+def test_gemini_item_quantity_is_normalized_with_legacy_fallback() -> None:
+    base={"meal_name":"Breakfast", "confidence":"high", "items":[{"name":"Eggs", "quantity":3, "quantity_unit":"egg", "calories":210, "protein_g":18, "carbs_g":3, "fat_g":15}, {"name":"Toast", "calories":100}]}
+    result=gemini_service.parse_gemini_analysis_response(json.dumps(base))
+    assert result['items'][0]['quantity'] == 3 and result['items'][0]['quantity_unit'] == 'egg'
+    assert result['items'][1]['quantity'] == 1 and result['items'][1]['quantity_unit'] == 'portion'
