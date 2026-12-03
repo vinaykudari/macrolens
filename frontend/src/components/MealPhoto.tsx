@@ -69,6 +69,17 @@ interface MealPhotoThumbnailProps {
   onOpenLightbox: () => void;
 }
 
+/** Non-interactive stored meal photo (safe to place inside a button). */
+export const MealPhotoImage: React.FC<{ photoUrl: string; alt: string; className?: string }> = ({
+  photoUrl,
+  alt,
+  className,
+}) => {
+  const { src, failed, onImgError } = useAuthenticatedPhotoUrl(photoUrl);
+  if (!src || failed) return null;
+  return <img src={src} alt={alt} className={className} loading="lazy" onError={onImgError} />;
+};
+
 export const MealPhotoThumbnail: React.FC<MealPhotoThumbnailProps> = ({
   photoUrl,
   mealName,

@@ -3,25 +3,29 @@ import { manualCalories } from '../utils/nutrition';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeft,
   Calendar,
   Camera,
   Check,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Clock,
+  History,
   ImagePlus,
   Loader2,
   MessageSquareText,
   Plus,
   RotateCcw,
+  Search,
   Sparkles,
   Trash2,
+  Utensils,
   X,
 } from 'lucide-react';
 import {
   apiClient,
   ApiError,
-  getRecentMealsCache,
   PRESET_QUICK_MEALS,
 } from '../api/client';
 import type {
@@ -33,19 +37,31 @@ import type {
 import {
   combineDateAndTimeToIso,
   getLocalDateString,
+  formatDayLabel,
   formatLongDate,
   formatShortDate,
-  getTzOffsetMinutes,
-  shiftDateString,
+  normalizeIsoTimestamp,
   toTimeInputValue,
 } from '../utils/date';
 import { prepareMealImage } from '../utils/image';
 import { readPhotoDate } from '../utils/photoDate';
 import { VoiceDictateButton } from './VoiceDictateButton';
 import { ItemQuantityControl } from './ItemQuantityControl';
+import { MealPhotoImage } from './MealPhoto';
 import { itemQuantity, setItemQuantity, updateTotalsForItem } from '../utils/itemQuantity';
+import { buildHistoryEntries, mealToDraft, normalizeMealName, type MealDraft } from '../utils/mealHistory';
 
-export type SnapInitialTab = 'photo' | 'describe' | 'manual';
+export type SnapInitialTab = 'photo' | 'describe' | 'history' | 'manual';
+type SheetTab = 'photo' | 'describe' | 'history';
+type ReviewSource = 'photo' | 'text' | 'recent';
+
+interface ReviewOrigin {
+  /** Short label shown on the review screen, e.g. "From your history". */
+  label: string;
+  /** Extra context, e.g. "Last logged Tue, Dec 2". */
+  detail?: string;
+  photoUrl?: string | null;
+}
 
 interface SnapMealSheetProps {
   isOpen: boolean;
@@ -102,6 +118,26 @@ function scaleNum(n: number, mult: number, decimals = 1): number {
   return Math.round(n * mult * factor) / factor;
 }
 
+function toSheetTab(initialTab: SnapInitialTab): SheetTab {
+  if (initialTab === 'photo' || initialTab === 'history') return initialTab;
+  return 'describe';
+}
+
+function itemCountLabel(count: number): string {
+  return `${count} ${count === 1 ? 'item' : 'items'}`;
+}
+
+function lastLoggedLabel(loggedAt: string): string {
+  const day = formatDayLabel(getLocalDateString(normalizeIsoTimestamp(loggedAt)));
+  return `Last logged ${day === 'Today' || day === 'Yesterday' ? day.toLowerCase() : day}`;
+}
+
+function reviewBackLabel(source: ReviewSource): string {
+  if (source === 'photo') return 'Back to photo';
+  if (source === 'text') return 'Back to description';
+  return 'Back to history';
+}
+
 export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
   isOpen,
   initialTab,
@@ -112,9 +148,7 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
   onClose,
   onMealLogged,
 }) => {
-  const [tab, setTab] = useState<'photo' | 'describe'>(
-    initialTab === 'photo' ? 'photo' : 'describe'
-  );
+  const [tab, setTab] = useState<SheetTab>(() => toSheetTab(initialTab));
 
   // Photo capture state
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -125,10 +159,12 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
   // Text describe state
   const [description, setDescription] = useState<string>('');
 
-  // Shared analysis & confirmation state
+  // Shared review & confirmation state (AI estimate or a meal picked from history)
   const [analyzing, setAnalyzing] = useState<boolean>(false);
   const [analysis, setAnalysis] = useState<AnalyzeMealResponse | null>(null);
-  const [analysisSource, setAnalysisSource] = useState<'photo' | 'text'>('photo');
+  const [analysisSource, setAnalysisSource] = useState<ReviewSource>('photo');
+  const [reviewOrigin, setReviewOrigin] = useState<ReviewOrigin | null>(null);
+  const [reviewOriginal, setReviewOriginal] = useState<MealDraft | null>(null);
   const [editedMealName, setEditedMealName] = useState<string>('');
   const [baseItems, setBaseItems] = useState<MealItem[]>([]);
   const [baseTotal, setBaseTotal] = useState({
@@ -148,9 +184,13 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
   const [manualFat, setManualFat] = useState<string>('');
   const [manualNote, setManualNote] = useState<string>('');
   const [manualMult, setManualMult] = useState<number>(1);
-  const [manualItems, setManualItems] = useState<MealItem[]>([]);
-  const [yesterdayMeals, setYesterdayMeals] = useState<MealRecord[]>([]);
+
+  // Past meals (History tab + describe suggestions)
   const [mealHistory, setMealHistory] = useState<MealRecord[]>([]);
+  const [historyLoading, setHistoryLoading] = useState<boolean>(false);
+  const [historyQuery, setHistoryQuery] = useState<string>('');
+  const [historySearchResults, setHistorySearchResults] = useState<MealRecord[]>([]);
+  const [historySearching, setHistorySearching] = useState<boolean>(false);
 
   // Date + Time for current or past-day logging
   const [logDate, setLogDate] = useState<string>(selectedDate);
@@ -159,7 +199,6 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
   const [photoDateApplied, setPhotoDateApplied] = useState(false);
 
   const [saving, setSaving] = useState<boolean>(false);
-  const [quickSavingId, setQuickSavingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const photoSaveIdRef = useRef<string | null>(null);
@@ -172,7 +211,7 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
-    setTab(initialTab === 'photo' ? 'photo' : 'describe');
+    setTab(toSheetTab(initialTab));
     setShowManualEntry(initialTab === 'manual');
     setError(null);
 
@@ -194,31 +233,51 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
-    const yesterday = shiftDateString(getLocalDateString(), -1);
-    apiClient
-      .getMeals(yesterday, getTzOffsetMinutes())
-      .then((meals) => {
-        if (!cancelled) setYesterdayMeals(meals);
-      })
-      .catch(() => {
-        // Ignore silent history fetch failure
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [isOpen]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    let cancelled = false;
     setMealHistory([]);
+    setHistoryLoading(true);
     apiClient.getMealLogs({ page: 1, pageSize: 50 }).then((result) => {
       if (!cancelled) setMealHistory(result.items);
-    }).catch(() => { if (!cancelled) setMealHistory([]); });
+    }).catch(() => { if (!cancelled) setMealHistory([]); })
+      .finally(() => { if (!cancelled) setHistoryLoading(false); });
     return () => { cancelled = true; };
   }, [isOpen, userId]);
 
-  const suggestions = useMemo(() => suggestMeals(mealHistory, logDate === selectedDate ? recentMealsFromDay : [], logDate, logTime, description), [mealHistory, recentMealsFromDay, selectedDate, logDate, logTime, description]);
+  // Search older meals on the server once the user types (recent meals are filtered locally).
+  useEffect(() => {
+    if (!isOpen) return;
+    const q = historyQuery.trim();
+    if (!q) {
+      setHistorySearchResults([]);
+      setHistorySearching(false);
+      return;
+    }
+    let cancelled = false;
+    setHistorySearching(true);
+    const timer = window.setTimeout(() => {
+      apiClient
+        .getMealLogs({ page: 1, pageSize: 50, q })
+        .then((result) => { if (!cancelled) setHistorySearchResults(result.items); })
+        .catch(() => { if (!cancelled) setHistorySearchResults([]); })
+        .finally(() => { if (!cancelled) setHistorySearching(false); });
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [isOpen, historyQuery]);
+
+  const historyEntries = useMemo(
+    () => buildHistoryEntries([...mealHistory, ...historySearchResults], historyQuery),
+    [mealHistory, historySearchResults, historyQuery]
+  );
+
+  const suggestions = useMemo(() => {
+    const names = suggestMeals(mealHistory, logDate === selectedDate ? recentMealsFromDay : [], logDate, logTime, description);
+    const latestByName = new Map(buildHistoryEntries(mealHistory, '', 200).map((entry) => [entry.key, entry.meal]));
+    return names
+      .map((name) => latestByName.get(normalizeMealName(name)))
+      .filter((meal): meal is MealRecord => Boolean(meal));
+  }, [mealHistory, recentMealsFromDay, selectedDate, logDate, logTime, description]);
 
   useEffect(() => {
     if (!selectedFile) {
@@ -243,6 +302,8 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
     setDescription('');
     setAnalysis(null);
     setAnalysisSource('photo');
+    setReviewOrigin(null);
+    setReviewOriginal(null);
     setEditedMealName('');
     setBaseItems([]);
     setBaseTotal({ calories: 0, protein_g: 0, carbs_g: 0, fat_g: 0 });
@@ -255,7 +316,7 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
     setManualFat('');
     setManualNote('');
     setManualMult(1);
-    setManualItems([]);
+    setHistoryQuery('');
     setError(null);
   };
 
@@ -302,23 +363,102 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
     setCustomDateTimeTouched(true);
   };
 
+  /** Open the review screen with an editable draft (from AI or from a past meal). */
+  const loadReview = (
+    draft: MealDraft,
+    source: ReviewSource,
+    origin: ReviewOrigin,
+    meta: Pick<AnalyzeMealResponse, 'detected_reference' | 'confidence'>
+  ) => {
+    setAnalysis({
+      meal_name: draft.meal_name,
+      detected_reference: meta.detected_reference,
+      confidence: meta.confidence,
+      notes: draft.notes,
+      total: draft.total,
+      items: draft.items,
+    });
+    setAnalysisSource(source);
+    setReviewOrigin(origin);
+    setReviewOriginal(draft);
+    setEditedMealName(draft.meal_name || 'Meal');
+    setBaseItems(draft.items);
+    setBaseTotal(draft.total);
+    setConfirmNotes(draft.notes);
+    setError(null);
+  };
+
   const applyAnalysisResult = (
     result: AnalyzeMealResponse,
     sourceKind: 'photo' | 'text',
     fallbackNote: string
   ) => {
-    setAnalysis(result);
-    setAnalysisSource(sourceKind);
-    setEditedMealName(result.meal_name || 'Analyzed Meal');
-    const items = Array.isArray(result.items) ? result.items : [];
-    setBaseItems(items);
-    setBaseTotal({
-      calories: Number(result.total?.calories) || 0,
-      protein_g: Number(result.total?.protein_g) || 0,
-      carbs_g: Number(result.total?.carbs_g) || 0,
-      fat_g: Number(result.total?.fat_g) || 0,
-    });
-    setConfirmNotes(result.notes || fallbackNote || '');
+    loadReview(
+      {
+        meal_name: result.meal_name || 'Analyzed Meal',
+        notes: result.notes || fallbackNote || '',
+        items: Array.isArray(result.items) ? result.items : [],
+        total: {
+          calories: Number(result.total?.calories) || 0,
+          protein_g: Number(result.total?.protein_g) || 0,
+          carbs_g: Number(result.total?.carbs_g) || 0,
+          fat_g: Number(result.total?.fat_g) || 0,
+        },
+      },
+      sourceKind,
+      { label: sourceKind === 'photo' ? 'AI estimate from your photo' : 'AI estimate from your description' },
+      { detected_reference: result.detected_reference, confidence: result.confidence }
+    );
+  };
+
+  /** A past meal has no photo capture time; fall back to the selected day unless the user set one. */
+  const clearPhotoDateForReuse = () => {
+    if (photoDateRef.current && !dateTimeEditedRef.current) {
+      setLogDate(selectedDate);
+      setLogTime(toTimeInputValue());
+      setCustomDateTimeTouched(selectedDate !== getLocalDateString());
+    }
+    photoDateRef.current = null;
+    setPhotoDateApplied(false);
+  };
+
+  const handleSelectHistoryMeal = (meal: MealRecord) => {
+    clearPhotoDateForReuse();
+    setTab('history');
+    loadReview(
+      mealToDraft(meal),
+      'recent',
+      {
+        label: 'From your history',
+        detail: lastLoggedLabel(meal.logged_at),
+        photoUrl: meal.has_photo ? meal.photo_url ?? null : null,
+      },
+      { detected_reference: null, confidence: meal.confidence ?? '' }
+    );
+  };
+
+  const handleSelectPreset = (tpl: QuickMealTemplate) => {
+    clearPhotoDateForReuse();
+    setTab('history');
+    loadReview(
+      mealToDraft({ ...tpl, notes: null }),
+      'recent',
+      { label: 'Quick add' },
+      { detected_reference: null, confidence: '' }
+    );
+  };
+
+  const handleBackFromReview = () => {
+    setAnalysis(null);
+    setReviewOrigin(null);
+    setReviewOriginal(null);
+    setError(null);
+  };
+
+  const handleResetReview = () => {
+    if (!reviewOriginal) return;
+    setBaseItems(reviewOriginal.items);
+    setBaseTotal(reviewOriginal.total);
   };
 
   const handleAnalyzePhoto = async () => {
@@ -379,8 +519,13 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
   const handleRemoveAnalyzedItem = (index: number) => {
     const before = baseItems[index];
     if (!before) return;
-    setBaseItems((items) => items.filter((_, i) => i !== index));
-    setBaseTotal((total) => updateTotalsForItem(total, before, null));
+    const remaining = baseItems.filter((_, i) => i !== index);
+    setBaseItems(remaining);
+    setBaseTotal((total) =>
+      remaining.length === 0
+        ? { calories: 0, protein_g: 0, carbs_g: 0, fat_g: 0 }
+        : updateTotalsForItem(total, before, null)
+    );
   };
 
   const scaledTotals = {
@@ -390,6 +535,10 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
     fat_g: scaleNum(baseTotal.fat_g, 1, 1),
   };
   const scaledItems = baseItems;
+  const reviewModified =
+    reviewOriginal !== null && (baseItems !== reviewOriginal.items || baseTotal !== reviewOriginal.total);
+  const canLogReview =
+    baseItems.length > 0 || scaledTotals.calories > 0 || scaledTotals.protein_g > 0;
 
   const getLoggedAtPayload = (): string | undefined => {
     if (photoDateRef.current) return photoDateRef.current.toISOString();
@@ -404,6 +553,10 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
     if (!analysis || photoSavingRef.current) return;
     if (!editedMealName.trim()) {
       setError('Please enter a meal name.');
+      return;
+    }
+    if (!canLogReview) {
+      setError('All items were removed. Reset the meal or pick another one.');
       return;
     }
     setError(null);
@@ -442,95 +595,6 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
     }
   };
 
-  const recentTemplates = useMemo<QuickMealTemplate[]>(() => {
-    const cached = getRecentMealsCache(userId);
-    const seen = new Set<string>();
-    const combined: QuickMealTemplate[] = [];
-
-    const pushMeal = (m: MealRecord) => {
-      const key = m.meal_name.trim().toLowerCase();
-      if (!key || seen.has(key)) return;
-      seen.add(key);
-      const mult = m.portion_multiplier && m.portion_multiplier > 0 ? m.portion_multiplier : 1;
-      combined.push({
-        id: `meal-${m.id}`,
-        meal_name: m.meal_name,
-        calories: Math.round(m.calories / mult),
-        protein_g: scaleNum(m.protein_g, 1 / mult, 1),
-        carbs_g: scaleNum(m.carbs_g, 1 / mult, 1),
-        fat_g: scaleNum(m.fat_g, 1 / mult, 1),
-        items: (m.items || []).map((it) => ({
-          ...it,
-          quantity: itemQuantity(it) / mult,
-          estimated_grams: Math.round(it.estimated_grams / mult),
-          calories: Math.round(it.calories / mult),
-          protein_g: scaleNum(it.protein_g, 1 / mult, 1),
-          carbs_g: scaleNum(it.carbs_g, 1 / mult, 1),
-          fat_g: scaleNum(it.fat_g, 1 / mult, 1),
-        })),
-        notes: m.notes ?? null,
-      });
-    };
-
-    recentMealsFromDay.forEach(pushMeal);
-    yesterdayMeals.forEach(pushMeal);
-    cached.forEach((entry) => {
-      const key = entry.meal_name.trim().toLowerCase();
-      if (!key || seen.has(key)) return;
-      seen.add(key);
-      combined.push(entry);
-    });
-
-    PRESET_QUICK_MEALS.forEach((preset) => {
-      const key = preset.meal_name.trim().toLowerCase();
-      if (!seen.has(key)) {
-        seen.add(key);
-        combined.push(preset);
-      }
-    });
-
-    return combined.slice(0, 6);
-  }, [userId, recentMealsFromDay, yesterdayMeals]);
-
-  const handleInstantQuickLog = async (tpl: QuickMealTemplate) => {
-    setError(null);
-    setQuickSavingId(tpl.id);
-    try {
-      const created = await apiClient.createMeal({
-        meal_name: tpl.meal_name,
-        logged_at: getLoggedAtPayload(),
-        source: 'recent',
-        notes: tpl.notes ?? null,
-        portion_multiplier: 1,
-        items: tpl.items || [],
-        calories: Math.round(tpl.calories),
-        protein_g: Number(tpl.protein_g) || 0,
-        carbs_g: Number(tpl.carbs_g) || 0,
-        fat_g: Number(tpl.fat_g) || 0,
-      });
-      resetAll();
-      onMealLogged(created);
-    } catch (err) {
-      setError(
-        err instanceof ApiError ? err.message : 'Failed to log quick snack.'
-      );
-    } finally {
-      setQuickSavingId(null);
-    }
-  };
-
-  const handlePopulateManualForm = (tpl: QuickMealTemplate) => {
-    setShowManualEntry(true);
-    setManualName(tpl.meal_name);
-    setManualCal(String(Math.round(tpl.calories)));
-    setManualPro(String(Math.round(tpl.protein_g * 10) / 10));
-    setManualCarb(String(Math.round(tpl.carbs_g * 10) / 10));
-    setManualFat(String(Math.round(tpl.fat_g * 10) / 10));
-    setManualNote(tpl.notes || '');
-    setManualItems(tpl.items || []);
-    setManualMult(1);
-  };
-
   const handleSaveManualMeal = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setError(null);
@@ -547,29 +611,19 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
       return;
     }
 
-    const scaledManualItems =
-      manualItems.length > 0
-        ? manualItems.map((it) => ({
-            ...it,
-            quantity: itemQuantity(it) * manualMult,
-            estimated_grams: Math.round(it.estimated_grams * manualMult),
-            calories: Math.round(it.calories * manualMult),
-            protein_g: scaleNum(it.protein_g, manualMult, 1),
-            carbs_g: scaleNum(it.carbs_g, manualMult, 1),
-            fat_g: scaleNum(it.fat_g, manualMult, 1),
-          }))
-        : [
-            {
-              name: manualName.trim(),
-              portion_description:
-                manualMult === 1 ? '1 serving' : `${manualMult}x serving`,
-              estimated_grams: 0,
-              calories: Math.round(cal * manualMult),
-              protein_g: scaleNum(pro, manualMult, 1),
-              carbs_g: scaleNum(carb, manualMult, 1),
-              fat_g: scaleNum(fat, manualMult, 1),
-            },
-          ];
+    const scaledManualItems: MealItem[] = [
+      {
+        name: manualName.trim(),
+        portion_description: '',
+        quantity: manualMult,
+        quantity_unit: 'serving',
+        estimated_grams: 0,
+        calories: Math.round(cal * manualMult),
+        protein_g: scaleNum(pro, manualMult, 1),
+        carbs_g: scaleNum(carb, manualMult, 1),
+        fat_g: scaleNum(fat, manualMult, 1),
+      },
+    ];
 
     setSaving(true);
     try {
@@ -578,7 +632,7 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
         logged_at: getLoggedAtPayload(),
         source: 'manual',
         notes: manualNote.trim() || null,
-        portion_multiplier: manualMult,
+        portion_multiplier: 1,
         items: scaledManualItems,
         calories: Math.round(cal * manualMult),
         protein_g: scaleNum(pro, manualMult, 1),
@@ -620,11 +674,25 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
       <div className="sheet-panel">
         <div className="sheet-handle" />
         <div className="sheet-header">
-          <div>
-            <h2 className="sheet-title">
-              {analysis ? 'Review & Tweak Portion' : 'Add Meal'}
-            </h2>
-            <div className="sheet-log-date">{formatLongDate(logDate)}</div>
+          <div className="sheet-header-main">
+            {analysis && (
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label={reviewBackLabel(analysisSource)}
+                title={reviewBackLabel(analysisSource)}
+                onClick={handleBackFromReview}
+                disabled={saving}
+              >
+                <ArrowLeft size={18} />
+              </button>
+            )}
+            <div>
+              <h2 className="sheet-title">
+                {analysis ? 'Review meal' : 'Add meal'}
+              </h2>
+              <div className="sheet-log-date">{formatLongDate(logDate)}</div>
+            </div>
           </div>
 
           <button
@@ -639,7 +707,8 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
 
         <div className="sheet-body">
           {!analysis && (
-            <div className="segmented" role="tablist">
+            <>
+            <div className="segmented" role="tablist" aria-label="How do you want to add this meal?">
               <button
                 type="button"
                 role="tab"
@@ -651,7 +720,7 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
                 }}
               >
                 <Camera size={16} />
-                <span>Snap Photo</span>
+                <span>Photo</span>
               </button>
               <button
                 type="button"
@@ -664,9 +733,28 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
                 }}
               >
                 <MessageSquareText size={16} />
-                <span>Describe Meal</span>
+                <span>Describe</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === 'history'}
+                className={`segmented-btn ${tab === 'history' ? 'is-active' : ''}`}
+                onClick={() => {
+                  setTab('history');
+                  setError(null);
+                }}
+              >
+                <History size={16} />
+                <span>History</span>
               </button>
             </div>
+            <p className="tab-hint">
+              {tab === 'photo' && 'Snap or upload a photo. AI estimates the items and macros.'}
+              {tab === 'describe' && 'Type or say what you ate. AI estimates the items and macros.'}
+              {tab === 'history' && "Pick a meal you've logged before. No AI needed: adjust the items and add it."}
+            </p>
+            </>
           )}
 
           {error && (
@@ -900,9 +988,19 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
                 />
                 {suggestions.length > 0 && (
                   <div className="meal-suggestions">
-                    <span>From your meals</span>
+                    <span>Had this before? Log it again without AI</span>
                     <div className="chip-row">
-                      {suggestions.map((meal) => <button key={meal} type="button" className="chip" onClick={() => setDescription(meal)}>{meal}</button>)}
+                      {suggestions.map((meal) => (
+                        <button
+                          key={String(meal.id)}
+                          type="button"
+                          className="chip"
+                          onClick={() => handleSelectHistoryMeal(meal)}
+                        >
+                          <History size={12} />
+                          <span>{meal.meal_name}</span>
+                        </button>
+                      ))}
                     </div>
                   </div>
                 )}
@@ -958,43 +1056,6 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
                 </label>
               </div></div></details>
 
-              <details className="photo-options"><summary>Recent and quick meals</summary>
-                <div className="photo-options-content"><div className="quick-recent-list">
-                  {recentTemplates.map((tpl) => {
-                    const isQuickBusy = quickSavingId === tpl.id;
-                    return (
-                      <div key={tpl.id} className="quick-recent-card">
-                        <button
-                          type="button"
-                          className="quick-recent-info"
-                          onClick={() => handlePopulateManualForm(tpl)}
-                        >
-                          <div className="quick-recent-name">{tpl.meal_name}</div>
-                          <div className="quick-recent-macros tabular">
-                            {Math.round(tpl.calories)} kcal · {Math.round(tpl.protein_g)}g P ·{' '}
-                            {Math.round(tpl.carbs_g)}g C · {Math.round(tpl.fat_g)}g F
-                          </div>
-                        </button>
-
-                        <button
-                          type="button"
-                          className="btn btn-teal btn-sm"
-                          disabled={isQuickBusy || saving || analyzing}
-                          onClick={() => handleInstantQuickLog(tpl)}
-                        >
-                          {isQuickBusy ? (
-                            <Loader2 size={14} className="spin" />
-                          ) : (
-                            <Plus size={14} />
-                          )}
-                          <span>Add</span>
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div></div>
-              </details>
-
               <div>
                 <button
                   type="button"
@@ -1002,7 +1063,7 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
                   onClick={() => setShowManualEntry((prev) => !prev)}
                 >
                   {showManualEntry ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
-                  <span>Enter manually</span>
+                  <span>Enter calories & macros manually</span>
                 </button>
 
                 {showManualEntry && (
@@ -1030,7 +1091,7 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
                           className="input input-compact"
                           placeholder="210"
                           value={manualCal}
-                          onChange={(e) => { setManualCal(e.target.value); setManualItems([]); }}
+                          onChange={(e) => setManualCal(e.target.value)}
                         />
                       </label>
                       <label className="field">
@@ -1043,7 +1104,7 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
                           className="input input-compact"
                           placeholder="20"
                           value={manualPro}
-                          onChange={(e) => { setManualPro(e.target.value); setManualItems([]); }}
+                          onChange={(e) => setManualPro(e.target.value)}
                         />
                       </label>
                       <label className="field">
@@ -1056,7 +1117,7 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
                           className="input input-compact"
                           placeholder="22"
                           value={manualCarb}
-                          onChange={(e) => { setManualCarb(e.target.value); setManualItems([]); }}
+                          onChange={(e) => setManualCarb(e.target.value)}
                         />
                       </label>
                       <label className="field">
@@ -1069,7 +1130,7 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
                           className="input input-compact"
                           placeholder="7"
                           value={manualFat}
-                          onChange={(e) => { setManualFat(e.target.value); setManualItems([]); }}
+                          onChange={(e) => setManualFat(e.target.value)}
                         />
                       </label>
                     </div>
@@ -1112,53 +1173,142 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
             </>
           )}
 
-          {/* Confirmation & Quick-Tweak View (Shared for Photo & Text Analysis) */}
+          {/* Mode 3: History (re-log a past meal without AI) */}
+          {tab === 'history' && !analysis && (
+            <div className="history-panel">
+              <div className="search-input-wrap">
+                <Search size={16} className="search-input-icon" />
+                <input
+                  type="search"
+                  className="input input-compact search-input"
+                  placeholder="Search meals or foods"
+                  value={historyQuery}
+                  onChange={(e) => setHistoryQuery(e.target.value)}
+                  aria-label="Search past meals"
+                />
+                {historyQuery && (
+                  <button
+                    type="button"
+                    className="search-clear-btn"
+                    aria-label="Clear search"
+                    onClick={() => setHistoryQuery('')}
+                  >
+                    <X size={15} />
+                  </button>
+                )}
+              </div>
+
+              <div className="history-section">
+                <div className="history-section-title">
+                  {historyQuery.trim() ? 'Matching meals' : 'Recent meals'}
+                  {historySearching && <Loader2 size={13} className="spin" aria-label="Searching" />}
+                </div>
+                {historyLoading && historyEntries.length === 0 ? (
+                  <div className="history-list" aria-busy="true">
+                    <div className="skeleton history-skeleton" />
+                    <div className="skeleton history-skeleton" />
+                    <div className="skeleton history-skeleton" />
+                  </div>
+                ) : historyEntries.length > 0 ? (
+                  <div className="history-list">
+                    {historyEntries.map(({ key, meal, itemCount }) => (
+                      <button
+                        key={key}
+                        type="button"
+                        className="history-meal-row"
+                        onClick={() => handleSelectHistoryMeal(meal)}
+                      >
+                        <span className="history-meal-thumb" aria-hidden="true">
+                          <Utensils size={18} />
+                          {meal.has_photo && meal.photo_url && (
+                            <MealPhotoImage photoUrl={meal.photo_url} alt="" />
+                          )}
+                        </span>
+                        <span className="history-meal-info">
+                          <span className="history-meal-name">{meal.meal_name}</span>
+                          <span className="history-meal-meta">
+                            {itemCountLabel(Math.max(1, itemCount))} · {lastLoggedLabel(meal.logged_at)}
+                          </span>
+                          <span className="history-meal-macros tabular">
+                            {Math.round(meal.calories).toLocaleString()} kcal · {Math.round(meal.protein_g)}g protein
+                          </span>
+                        </span>
+                        <ChevronRight size={18} className="history-meal-chevron" aria-hidden="true" />
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="history-empty">
+                    {historyQuery.trim()
+                      ? historySearching
+                        ? 'Searching your meals…'
+                        : `No past meals match "${historyQuery.trim()}".`
+                      : 'No past meals yet. Meals you log with a photo or description will show up here.'}
+                  </p>
+                )}
+              </div>
+
+              {!historyQuery.trim() && (
+                <div className="history-section">
+                  <div className="history-section-title">Quick add</div>
+                  <div className="history-list">
+                    {PRESET_QUICK_MEALS.map((tpl) => (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        className="history-meal-row history-meal-row--compact"
+                        onClick={() => handleSelectPreset(tpl)}
+                      >
+                        <span className="history-meal-thumb" aria-hidden="true">
+                          <Plus size={16} />
+                        </span>
+                        <span className="history-meal-info">
+                          <span className="history-meal-name">{tpl.meal_name}</span>
+                          <span className="history-meal-macros tabular">
+                            {Math.round(tpl.calories)} kcal · {Math.round(tpl.protein_g)}g protein
+                          </span>
+                        </span>
+                        <ChevronRight size={18} className="history-meal-chevron" aria-hidden="true" />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Review: shared by AI estimates (photo/description) and meals picked from history */}
           {analysis && (
             <>
-              <div className="row-md">
-                {analysisSource === 'photo' && previewUrl && (
-                  <img
-                    src={previewUrl}
-                    alt="Analyzed meal"
-                    className="analysis-thumb"
-                  />
-                )}
-                <div className="flex-1 stack-sm">
-                  <div className="analysis-badges-row">
-                    {analysisSource === 'text' && (
-                      <span className="ref-badge">
-                        <Sparkles size={12} />
-                        <span>From description</span>
-                      </span>
-                    )}
-                    {analysis.confidence && (
-                      <span
-                        className={`confidence-pill ${getConfidenceClass(
-                          analysis.confidence
-                        )}`}
-                      >
+              <div className="review-origin">
+                <span className="review-origin-thumb" aria-hidden="true">
+                  {analysisSource === 'recent' ? <History size={18} /> : <Sparkles size={18} />}
+                  {analysisSource === 'photo' && previewUrl ? (
+                    <img src={previewUrl} alt="" />
+                  ) : reviewOrigin?.photoUrl ? (
+                    <MealPhotoImage photoUrl={reviewOrigin.photoUrl} alt="" />
+                  ) : null}
+                </span>
+                <div className="review-origin-text">
+                  <div className="review-origin-label">{reviewOrigin?.label}</div>
+                  <div className="review-origin-detail">
+                    {reviewOrigin?.detail && <span>{reviewOrigin.detail}</span>}
+                    {analysisSource !== 'recent' && analysis.confidence && (
+                      <span className={`confidence-pill ${getConfidenceClass(analysis.confidence)}`}>
                         {analysis.confidence} confidence
                       </span>
                     )}
                   </div>
-
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm btn-inline-reset"
-                    onClick={() => setAnalysis(null)}
-                  >
-                    <RotateCcw size={13} />
-                    <span>
-                      {analysisSource === 'photo'
-                        ? 'Re-analyze / Change Photo'
-                        : 'Edit Description'}
-                    </span>
-                  </button>
                 </div>
               </div>
+              <p className="review-hint">
+                {analysisSource === 'recent'
+                  ? "Adjust quantities or remove anything you didn't have this time, then add it."
+                  : "Check the estimate: adjust quantities or remove anything you didn't eat."}
+              </p>
 
               <label className="field">
-                <span className="field-label">Meal Title</span>
+                <span className="field-label">Meal name</span>
                 <input
                   type="text"
                   className="input"
@@ -1194,12 +1344,26 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
                 </div>
               </div>
 
-              {scaledItems.length > 0 && (
-                <div className="field">
-                  <span className="field-label">
-                    <span>Detected Breakdown ({scaledItems.length})</span>
-                    <span className="text-muted">Adjust each item</span>
-                  </span>
+              <div className="field">
+                <div className="review-items-head">
+                  <span>Items ({scaledItems.length})</span>
+                  {reviewModified && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm btn-inline-reset"
+                      onClick={handleResetReview}
+                      disabled={saving}
+                    >
+                      <RotateCcw size={13} />
+                      <span>Reset changes</span>
+                    </button>
+                  )}
+                </div>
+                {scaledItems.length === 0 ? (
+                  <p className="review-empty">
+                    All items removed. Use <strong>Reset changes</strong> to bring them back.
+                  </p>
+                ) : (
                   <div className="stack-sm">
                     {scaledItems.map((item, idx) => (
                       <div key={`${item.name}-${idx}`} className="meal-item-row">
@@ -1208,14 +1372,14 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
                           <div className="meal-item-portion tabular">
                             {item.portion_description && (item.quantity_unit || 'portion') === 'portion' && itemQuantity(item) !== 1 ? 'Per portion: ' : ''}{item.portion_description}
                             {item.estimated_grams > 0
-                              ? ` · ~${item.estimated_grams}g`
+                              ? `${item.portion_description ? ' · ' : ''}~${Math.round(item.estimated_grams)}g`
                               : ''}
                           </div>
                           <ItemQuantityControl item={item} onChange={(value) => handleQuantityChange(idx, value)} disabled={saving} />
                         </div>
 
                         <div className="meal-item-macros tabular">
-                          <strong>{item.calories} kcal</strong>
+                          <strong>{Math.round(item.calories)} kcal</strong>
                           <div>
                             {Math.round(item.protein_g)}P · {Math.round(item.carbs_g)}C ·{' '}
                             {Math.round(item.fat_g)}F
@@ -1226,15 +1390,17 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
                           type="button"
                           className="icon-btn icon-btn--compact"
                           aria-label={`Remove ${item.name}`}
+                          title={`Remove ${item.name}`}
                           onClick={() => handleRemoveAnalyzedItem(idx)}
+                          disabled={saving}
                         >
                           <Trash2 size={14} />
                         </button>
                       </div>
                     ))}
                   </div>
-                </div>
-              )}
+                )}
+              </div>
 
               <div className="form-grid-2">
                 <label className="field">
@@ -1288,6 +1454,7 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
           )}
         </div>
 
+        {(analysis || tab !== 'history') && (
         <div className="sheet-footer">
           {!analysis && tab === 'photo' && (
             <button
@@ -1335,7 +1502,7 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
             <button
               type="button"
               className="btn btn-primary btn-full"
-              disabled={saving}
+              disabled={saving || !canLogReview}
               onClick={handleSaveAnalyzedMeal}
             >
               {saving ? (
@@ -1351,7 +1518,7 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
                 <>
                   <Check size={18} />
                   <span className="tabular">
-                    Log Meal · {scaledTotals.calories.toLocaleString()} kcal ·{' '}
+                    Add meal · {scaledTotals.calories.toLocaleString()} kcal ·{' '}
                     {Math.round(scaledTotals.protein_g)}g P
                   </span>
                 </>
@@ -1359,6 +1526,7 @@ export const SnapMealSheet: React.FC<SnapMealSheetProps> = ({
             </button>
           )}
         </div>
+        )}
       </div>
     </div>
   );
