@@ -223,6 +223,7 @@ export function saveMealToRecentCache(
 function extractErrorMessage(data: unknown, status: number): string {
   if (!data || typeof data !== 'object') {
     if (status === 401) return 'Session expired or invalid credentials.';
+    if (status === 504 || status === 524) return 'The request timed out. Please try again.';
     if (status >= 500) return 'Server error. Please try again in a moment.';
     return `Request failed (${status}).`;
   }
@@ -325,7 +326,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       }
     }
     const message =
-      typeof parsed === 'string' && parsed.trim()
+      typeof parsed === 'string' && parsed.trim() && !/^\s*</.test(parsed)
         ? parsed
         : extractErrorMessage(parsed, response.status);
     throw new ApiError(message, response.status);

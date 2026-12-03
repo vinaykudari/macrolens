@@ -2154,3 +2154,113 @@ def test_gemini_item_quantity_is_normalized_with_legacy_fallback() -> None:
     result=gemini_service.parse_gemini_analysis_response(json.dumps(base))
     assert result['items'][0]['quantity'] == 3 and result['items'][0]['quantity_unit'] == 'egg'
     assert result['items'][1]['quantity'] == 1 and result['items'][1]['quantity_unit'] == 'portion'
+
+
+def test_sdk_sets_bounded_timeout_and_retries_neon_with_medium_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    class FakeModels:
+        def __init__(self, http_options: Any) -> None:
+            self.http_options = http_options
+
+        def generate_content(self, **kwargs: Any) -> Any:
+            level = kwargs["config"].thinking_config.thinking_level.value
+            calls.append({"level": level, "http_options": self.http_options})
+            if len(calls) == 1:
+                raise TimeoutError("Read timed out")
+            return type(
+                "Response",
+                (),
+                {
+                    "text": json.dumps(
+                        {
+                            "meal_name": "Recovered Meal",
+                            "detected_reference": None,
+                            "confidence": "medium",
+                            "notes": "Fallback succeeded",
+                            "total": {"calories": 300, "protein_g": 25, "carbs_g": 20, "fat_g": 12},
+                            "items": [
+                                {
+                                    "name": "Chicken",
+                                    "portion_description": "1 serving",
+                                    "quantity": 1,
+                                    "quantity_unit": "serving",
+                                    "estimated_grams": 150,
+                                    "calories": 300,
+                                    "protein_g": 25,
+                                    "carbs_g": 20,
+                                    "fat_g": 12,
+                                }
+                            ],
+                        }
+                    )
+                },
+            )()
+
+    class FakeClient:
+        def __init__(self, **kwargs: Any) -> None:
+            self.models = FakeModels(kwargs.get("http_options"))
+
+    monkeypatch.setattr(gemini_service.genai, "Client", FakeClient)
+    result = gemini_service.analyze_meal_text(
+        description="chicken bowl",
+        api_key="test-key",
+        model="gemini-4-neon",
+    )
+    assert result["meal_name"] == "Recovered Meal"
+    assert [c["level"] for c in calls] == ["HIGH", "MEDIUM"]
+    assert calls[0]["http_options"].timeout == int(gemini_service.SDK_TIMEOUT_SECONDS * 1000)
+    assert calls[0]["http_options"].retry_options.attempts == 1
+    assert calls[1]["http_options"].timeout == int(gemini_service.FALLBACK_TIMEOUT_SECONDS * 1000)
+
+
+def test_analyze_meal_compresses_oversized_photo_before_gemini(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+
+    user = _signup_user(client, email="compress-analyze@example.com")
+    headers = _auth_headers(user["access_token"])
+
+    buf = io.BytesIO()
+    Image.new("RGB", (2400, 1800), (120, 180, 90)).save(buf, format="PNG")
+    raw_png = buf.getvalue()
+
+    captured: dict[str, Any] = {}
+
+    def fake_analyze_meal_photo(*, image_bytes: bytes, mime_type: str, **_: Any) -> dict[str, Any]:
+        captured["bytes"] = image_bytes
+        captured["mime_type"] = mime_type
+        return {
+            "meal_name": "Salad",
+            "detected_reference": None,
+            "confidence": "high",
+            "notes": "",
+            "total": {"calories": 200, "protein_g": 10, "carbs_g": 20, "fat_g": 8},
+            "items": [
+                {
+                    "name": "Salad",
+                    "portion_description": "1 bowl",
+                    "quantity": 1,
+                    "quantity_unit": "bowl",
+                    "estimated_grams": 200,
+                    "calories": 200,
+                    "protein_g": 10,
+                    "carbs_g": 20,
+                    "fat_g": 8,
+                }
+            ],
+        }
+
+    monkeypatch.setattr("app.main.analyze_meal_photo", fake_analyze_meal_photo)
+    resp = client.post(
+        "/api/meals/analyze",
+        headers=headers,
+        files={"image": ("large.png", raw_png, "image/png")},
+    )
+    assert resp.status_code == 200, resp.text
+    assert captured["mime_type"] == "image/jpeg"
+    with Image.open(io.BytesIO(captured["bytes"])) as resized:
+        assert max(resized.size) <= 1600

@@ -565,10 +565,17 @@ async def analyze_meal(
     combined_note = "; ".join(
         dict.fromkeys(part.strip() for part in (description, note) if part and part.strip())
     )
+    try:
+        analysis_bytes = await asyncio.to_thread(compress_photo, image_bytes)
+        analysis_mime = "image/jpeg"
+    except ValueError:
+        analysis_bytes = image_bytes
+        analysis_mime = mime_type
 
-    analyzed = analyze_meal_photo(
-        image_bytes=image_bytes,
-        mime_type=mime_type,
+    analyzed = await asyncio.to_thread(
+        analyze_meal_photo,
+        image_bytes=analysis_bytes,
+        mime_type=analysis_mime,
         note=combined_note,
         reference_hint=reference_hint,
     )
@@ -598,7 +605,11 @@ async def transcribe_meal_voice(
         empty_detail="Uploaded audio file is empty",
         unsupported_detail="Uploaded file must be a valid audio recording (MP4, WebM, OGG, WAV, MP3, AAC, or FLAC)",
     )
-    result = transcribe_meal_audio(audio_bytes=audio_bytes, mime_type=mime_type)
+    result = await asyncio.to_thread(
+        transcribe_meal_audio,
+        audio_bytes=audio_bytes,
+        mime_type=mime_type,
+    )
     return AudioTranscribeResponse(**result)
 
 

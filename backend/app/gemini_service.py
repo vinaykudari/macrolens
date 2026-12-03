@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import math
 import os
 import re
@@ -11,6 +12,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
+
+try:
+    import httpx
+except ImportError:  # pragma: no cover - optional when running stdlib-only
+    httpx = None  # type: ignore[assignment]
 
 try:
     from fastapi import HTTPException
@@ -38,6 +44,9 @@ except ImportError:  # pragma: no cover - allows standalone stdlib usage/testing
 
 DEFAULT_GEMINI_MODEL = "gemini-4-carbon"
 GEMINI_REST_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+SDK_TIMEOUT_SECONDS = 55.0
+FALLBACK_TIMEOUT_SECONDS = 30.0
+logger = logging.getLogger(__name__)
 
 # Isolated prompt constants for easy benchmarking and tuning against real food photos.
 GEMINI_SYSTEM_INSTRUCTION = """You are an expert sports nutritionist and visual food portion analyst.
@@ -557,6 +566,40 @@ def _resolve_gemini_config(
     return resolved_key, resolved_model
 
 
+def _resolve_thinking_level(model: str, explicit_level: str | None = None) -> str | None:
+    if explicit_level is not None:
+        return explicit_level
+    lowered = model.lower()
+    if lowered == "gemini-4-neon":
+        override = os.getenv("GEMINI_THINKING_LEVEL", "").strip().lower()
+        return override if override in ("minimal", "low", "medium", "high") else "high"
+    if lowered.startswith("gemini-3"):
+        return "minimal"
+    return None
+
+
+def _build_sdk_http_options(timeout_seconds: float) -> Any:
+    if types is None or not hasattr(types, "HttpOptions"):
+        return None
+    kwargs: dict[str, Any] = {"timeout": max(1000, int(timeout_seconds * 1000))}
+    if hasattr(types, "HttpRetryOptions"):
+        kwargs["retry_options"] = types.HttpRetryOptions(attempts=1)
+    return types.HttpOptions(**kwargs)
+
+
+def _is_timeout_error(exc: Exception) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    if httpx is not None and isinstance(exc, httpx.TimeoutException):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError):
+        return True
+    if getattr(exc, "code", None) in (408, 504):
+        return True
+    msg = str(getattr(exc, "message", "") or exc).lower()
+    return "timed out" in msg or "deadline exceeded" in msg or "timeout" in msg
+
+
 def _call_gemini_sdk(
     *,
     api_key: str,
@@ -566,8 +609,15 @@ def _call_gemini_sdk(
     media_bytes: bytes | None = None,
     mime_type: str | None = None,
     sdk_schema: Any = None,
+    thinking_level: str | None = None,
+    timeout_seconds: float = SDK_TIMEOUT_SECONDS,
 ) -> str:
-    client = genai.Client(api_key=api_key)
+    http_options = _build_sdk_http_options(timeout_seconds)
+    client = (
+        genai.Client(api_key=api_key, http_options=http_options)
+        if http_options is not None
+        else genai.Client(api_key=api_key)
+    )
     contents: list[Any] = [prompt]
     if media_bytes is not None and mime_type is not None:
         contents.append(types.Part.from_bytes(data=media_bytes, mime_type=mime_type))
@@ -578,11 +628,10 @@ def _call_gemini_sdk(
         "response_schema": sdk_schema if sdk_schema is not None else _build_sdk_response_schema(),
         "temperature": 0.2,
     }
-    if model.lower() == "gemini-4-neon":
-        config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="high")
-    elif model.lower().startswith("gemini-3") and hasattr(types, "ThinkingConfig"):
+    resolved_level = _resolve_thinking_level(model, thinking_level)
+    if resolved_level is not None and hasattr(types, "ThinkingConfig"):
         try:
-            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="minimal")
+            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=resolved_level)
         except TypeError:
             pass
 
@@ -642,7 +691,8 @@ def _call_gemini_rest(
     media_bytes: bytes | None = None,
     mime_type: str | None = None,
     rest_schema: dict[str, Any] | None = None,
-    timeout_seconds: float = 45.0,
+    thinking_level: str | None = None,
+    timeout_seconds: float = SDK_TIMEOUT_SECONDS,
 ) -> str:
     encoded_model = urllib.parse.quote(model, safe="")
     url = f"{GEMINI_REST_BASE_URL}/{encoded_model}:generateContent"
@@ -652,10 +702,9 @@ def _call_gemini_rest(
         "responseSchema": rest_schema if rest_schema is not None else GEMINI_REST_RESPONSE_SCHEMA,
         "temperature": 0.2,
     }
-    if model.lower() == "gemini-4-neon":
-        generation_config["thinkingConfig"] = {"thinkingLevel": "high"}
-    elif model.lower().startswith("gemini-3"):
-        generation_config["thinkingConfig"] = {"thinkingLevel": "minimal"}
+    resolved_level = _resolve_thinking_level(model, thinking_level)
+    if resolved_level is not None:
+        generation_config["thinkingConfig"] = {"thinkingLevel": resolved_level}
 
     parts: list[dict[str, Any]] = [{"text": prompt}]
     if media_bytes is not None and mime_type is not None:
@@ -732,7 +781,8 @@ def _call_gemini_raw(
 
     if genai is not None and types is not None:
         sdk_schema = sdk_schema_builder() if sdk_schema_builder is not None else _build_sdk_response_schema()
-        try:
+
+        def _invoke_sdk(level: str | None, timeout_s: float) -> str:
             return _call_gemini_sdk(
                 api_key=resolved_key,
                 model=resolved_model,
@@ -741,10 +791,37 @@ def _call_gemini_raw(
                 media_bytes=media_bytes,
                 mime_type=mime_type,
                 sdk_schema=sdk_schema,
+                thinking_level=level,
+                timeout_seconds=timeout_s,
             )
+
+        try:
+            return _invoke_sdk(None, SDK_TIMEOUT_SECONDS)
         except Exception as exc:
             if getattr(exc, "code", None) == 429:
                 raise _gemini_limit_error(str(getattr(exc, "message", "") or exc)) from exc
+            if _is_timeout_error(exc):
+                if resolved_model.lower() == "gemini-4-neon" and _resolve_thinking_level(resolved_model) == "high":
+                    logger.warning(
+                        "Gemini %s timed out at high thinking after %.0fs; retrying with medium thinking",
+                        resolved_model,
+                        SDK_TIMEOUT_SECONDS,
+                    )
+                    try:
+                        return _invoke_sdk("medium", FALLBACK_TIMEOUT_SECONDS)
+                    except Exception as retry_exc:
+                        if getattr(retry_exc, "code", None) == 429:
+                            raise _gemini_limit_error(str(getattr(retry_exc, "message", "") or retry_exc)) from retry_exc
+                        if _is_timeout_error(retry_exc):
+                            raise HTTPException(
+                                status_code=504,
+                                detail="Meal analysis timed out. Please try again.",
+                            ) from retry_exc
+                        raise
+                raise HTTPException(
+                    status_code=504,
+                    detail="Meal analysis timed out. Please try again.",
+                ) from exc
             raise
 
     return _call_gemini_rest(
